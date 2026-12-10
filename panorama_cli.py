@@ -57,7 +57,7 @@ OBJECT_TYPES = [
 ]
 # Order in which object types are applied so references resolve (groups
 # reference addresses/services, objects reference tags).
-BUILD = "2026-11-18-fix18 (REST Objects: accept complete bulk responses, verify pagination)"
+BUILD = "2026-12-10-fix19 (commits are admin-scoped partial commits; full commit requires explicit confirmation)"
 APPLY_ORDER = ["tag", "application", "service", "service-group", "address",
                "address-group"]
 SHARED_LABEL = "(shared)"  # pseudo group for shared objects
@@ -130,11 +130,22 @@ def _save_keyring(ring: dict) -> None:
               file=sys.stderr)
 
 
-def save_api_key(host: str, key: str) -> None:
+def save_api_key(host: str, key: str, user: str = "") -> None:
     ring = _load_keyring()
-    ring[host] = {"host": host, "key": key,
-                  "saved": datetime.now().isoformat(timespec="seconds")}
+    entry = {"host": host, "key": key,
+             "saved": datetime.now().isoformat(timespec="seconds")}
+    if user:
+        entry["user"] = user
+    ring[host] = entry
     _save_keyring(ring)
+
+
+def load_api_user(host: str) -> str:
+    """Admin username cached with this host's API key (may be empty)."""
+    entry = _load_keyring().get(host)
+    if isinstance(entry, dict):
+        return str(entry.get("user") or "")
+    return ""
 
 
 def forget_api_key(host: str) -> None:
@@ -228,7 +239,7 @@ def dig(obj, *keys):
 # --------------------------------------------------------------------------- #
 class PanoramaClient:
     def __init__(self, host: str, api_key: str, timeout: int = 60,
-                 debug: bool = False):
+                 debug: bool = False, user: str = ""):
         # Accept bare host or a full https:// URL.
         host = host.strip()
         if host.startswith("https://"):
@@ -239,6 +250,8 @@ class PanoramaClient:
         self.api_key = api_key
         self.timeout = timeout
         self.debug = debug
+        # Admin identity used for partial commits (see commit_changes).
+        self.user = user or ""
         self.session = requests.Session()
         self._running_config: dict | None = None
 
@@ -1511,34 +1524,31 @@ def _job_summary(data) -> str:
     return f"Commit result: {json.dumps(data, default=str)[:200]}"
 
 
-def commit_changes(client: PanoramaClient) -> None:
-    description = input("Commit description (blank for none): ").strip()
-    print("WARNING: this commits ALL pending Panorama changes (not just this "
-          "import) and pushes to managed devices.")
-    if input("Type 'yes' to commit: ").strip().lower() != "yes":
-        print("Commit skipped; changes stay in the candidate config.")
-        return
+def _print_commit_result(result) -> None:
+    printed = False
+    if isinstance(result, dict):
+        msg = result.get("msg")
+        if isinstance(msg, dict) and msg.get("line"):
+            print(msg["line"])
+            printed = True
+        if result.get("job"):
+            print(f"Commit job id: {result['job']}")
+            printed = True
+    if not printed:
+        print("Commit command accepted (job queued on Panorama).")
+    print("Monitor progress in Panorama: show jobs id <id> (UI or CLI).")
+
+
+def _full_commit(client: PanoramaClient, description: str) -> None:
+    """Commit ALL pending changes (XML first, then REST fallback)."""
     errors = []
     desc_xml = f"<description>{escape(description)}</description>" \
         if description else ""
-    # Classic XML commit (type=commit) first; some 12.1 builds lack a REST
-    # Commit route.
     try:
         result = client._request(
             {"type": "commit", "cmd": f"<commit>{desc_xml}</commit>"})
         client._running_config = None
-        printed = False
-        if isinstance(result, dict):
-            msg = result.get("msg")
-            if isinstance(msg, dict) and msg.get("line"):
-                print(msg["line"])
-                printed = True
-            if result.get("job"):
-                print(f"Commit job id: {result['job']}")
-                printed = True
-        if not printed:
-            print("Commit command accepted (job queued on Panorama).")
-        print("Monitor progress in Panorama: show jobs id <id> (UI or CLI).")
+        _print_commit_result(result)
         return
     except RuntimeError as exc:
         errors.append(f"XML API: {exc}")
@@ -1554,6 +1564,62 @@ def commit_changes(client: PanoramaClient) -> None:
         print(f"commit failed - {err}", file=sys.stderr)
     print("You can still commit from the Panorama UI (Commit button) or "
           "CLI ('commit').", file=sys.stderr)
+
+
+def commit_changes(client: PanoramaClient) -> None:
+    """Commit ONLY the changes made by this script's admin account.
+
+    PAN-OS partial commit: type=commit&action=partial with
+    <commit><partial><admin><member>NAME</member></admin></commit>
+    commits only the candidate changes made by the listed admin(s);
+    pending changes from other admins are left untouched.
+    """
+    admin = getattr(client, "user", "") or ""
+    members: list[str] = []
+    while True:
+        if admin:
+            raw = input(f"Admin whose changes to commit (comma-separated; "
+                        f"Enter = '{admin}'): ").strip() or admin
+        else:
+            raw = input("Admin name(s) whose changes to commit "
+                        "(comma-separated, or 'q' to cancel): ").strip()
+        if raw.lower() in ("q", "quit"):
+            print("Commit cancelled; changes stay in the candidate config.")
+            return
+        members = [m.strip() for m in raw.split(",") if m.strip()]
+        if members:
+            break
+        print("An admin name is required: a full commit would sweep in "
+              "other admins' pending changes.", file=sys.stderr)
+    description = input("Commit description (blank for none): ").strip()
+    admin_xml = "".join(f"<member>{escape(m)}</member>" for m in members)
+    desc_xml = (f"<description>{escape(description)}</description>"
+                if description else "")
+    cmd = (f"<commit>{desc_xml}<partial><admin>{admin_xml}</admin>"
+           f"</partial></commit>")
+    print(f"Partial commit: ONLY pending changes made by admin(s): "
+          f"{', '.join(members)}")
+    print("Changes by other admins stay in the candidate config; nothing "
+          "else is committed.")
+    if input("Type 'yes' to commit: ").strip().lower() != "yes":
+        print("Commit skipped; changes stay in the candidate config.")
+        return
+    try:
+        result = client._request(
+            {"type": "commit", "action": "partial", "cmd": cmd})
+        client._running_config = None
+        _print_commit_result(result)
+        return
+    except RuntimeError as exc:
+        print(f"partial commit failed - {exc}", file=sys.stderr)
+    print("A FULL commit would include other admins' pending changes too.",
+          file=sys.stderr)
+    if input("Attempt a FULL commit anyway? y/Enter=cancel: ").strip() \
+            .lower() == "y":
+        _full_commit(client, description)
+    else:
+        print("Commit skipped; changes stay in the candidate config.",
+              file=sys.stderr)
 
 
 def revert_import(client: PanoramaClient, device_group: str,
@@ -3387,6 +3453,8 @@ def main() -> None:
         api_key = load_api_key(args.host)
     if api_key:
         print(f"Using existing API key for {args.host}")
+        if not args.user:
+            args.user = load_api_user(args.host) or None
     else:
         others = sorted(h for h in _load_keyring() if h != args.host)
         if others:
@@ -3400,10 +3468,11 @@ def main() -> None:
             sys.exit("error: no saved API key; username and password are required")
         print(f"Generating API key on {args.host} ...")
         api_key = fetch_api_key(args.host, args.user, args.password)
-        save_api_key(args.host, api_key)
+        save_api_key(args.host, api_key, user=args.user)
         print(f"API key for {args.host} saved to {key_file_path().name}")
 
-    client = PanoramaClient(args.host, api_key, debug=args.debug)
+    client = PanoramaClient(args.host, api_key, debug=args.debug,
+                            user=args.user or "")
 
     if args.diagnose:
         run_diagnostics(client)

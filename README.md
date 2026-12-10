@@ -218,10 +218,15 @@ Flow:
    printed and saved to `diff_<device_group>_<timestamp>.txt` in the current
    directory.
 5. Post-import menu:
-   - **[1] commit changes** - optionally enter a commit description, then
-     confirm. Note: a Panorama commit pushes **all** pending changes (not just
-     this import) to managed devices. Returns a job id to monitor
-     (`show jobs id <id>`).
+   - **[1] commit changes** - commits ONLY the changes made by your admin
+     account, via a PAN-OS **partial commit**
+     (`type=commit&action=partial` with `<partial><admin><member>...`), so
+     pending changes from other admins are left untouched. The admin name
+     defaults to the login user (also cached with the API key) and can be
+     overridden (comma-separated list). A commit description can be added;
+     returns a job id to monitor (`show jobs id <id>`). A FULL commit of all
+     pending changes is only performed if you explicitly confirm it after the
+     partial commit fails.
    - **[2] revert this import** - deletes objects the import created and
      restores modified ones to their pre-import state (leaves other admins'
      pending changes untouched).
@@ -244,8 +249,8 @@ color), the field is dropped from that write with a loud WARNING.
 Existing objects are detected via the REST API and overwritten automatically
 (POST -> PUT -> delete+create cascade), so re-importing an updated file updates
 objects in place.
-The post-import commit is tried the same way (classic XML `type=commit`
-command first, REST `Commit` endpoint as fallback).
+The post-import commit is an admin-scoped partial commit (see above); only if
+that fails is a full commit offered, and only with explicit confirmation.
 
 ## Copy/move objects to shared
 
